@@ -1,0 +1,329 @@
+"""Local dark-mode Web UI for isobuild (``isobuild studio``), stdlib http.server only."""
+
+from __future__ import annotations
+
+import io
+import json
+import tempfile
+import threading
+import webbrowser
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+from isobuild.export import render_still, render_to_file
+from isobuild.presets import PRESET_INFO, PRESET_NAMES, build_scene
+from isobuild.render import lighting_for
+
+PREVIEW_W, PREVIEW_H = 960, 540
+
+_STUDIO_HTML = r"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>isobuild studio — Isometric Architecture Dioramas</title>
+<style>
+  :root { --bg:#0b0b0e; --panel:#131318; --card:#1a1a21; --border:#2c2b35; --text:#efeae1;
+          --muted:#9c968b; --accent:#d6a868; --accent2:#f0d3a4; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+         background:var(--bg); color:var(--text); }
+  header { display:flex; justify-content:space-between; align-items:center; padding:16px 26px;
+           background:var(--panel); border-bottom:1px solid var(--border); }
+  .brand { display:flex; align-items:baseline; gap:12px; }
+  h1 { margin:0; font-size:19px; letter-spacing:.22em; font-weight:600; }
+  .brand small { color:var(--muted); font-size:12px; letter-spacing:.04em; }
+  .badge { font-size:12px; color:var(--accent2); background:#241d12; padding:5px 12px; border-radius:999px;
+           border:1px solid #5a4526; letter-spacing:.04em; }
+  main { display:grid; grid-template-columns: 320px 1fr; gap:20px; padding:20px 26px; max-width:1520px; margin:0 auto; }
+  .panel { background:var(--panel); border:1px solid var(--border); border-radius:14px; padding:16px; }
+  h2 { margin:0 0 10px; font-size:11px; letter-spacing:.16em; color:var(--muted); text-transform:uppercase; font-weight:600; }
+  .plist { display:flex; flex-direction:column; gap:6px; margin-bottom:18px; }
+  .pbtn { text-align:left; padding:9px 12px; border-radius:9px; border:1px solid var(--border); background:var(--card);
+          color:var(--text); cursor:pointer; font-size:13px; display:flex; gap:10px; align-items:center; }
+  .pbtn .n { color:var(--accent); font-variant-numeric: tabular-nums; font-size:11px; width:18px; }
+  .pbtn:hover { border-color:#4a4656; }
+  .pbtn.active { border-color:var(--accent); background:#241d12; box-shadow: inset 0 0 0 1px #5a4526; }
+  .control { margin-bottom:13px; }
+  .control label { display:flex; justify-content:space-between; font-size:12px; color:var(--muted); margin-bottom:5px; }
+  .control label strong { color:var(--text); font-weight:600; font-variant-numeric: tabular-nums; }
+  select, input[type=number] { width:100%; padding:8px 10px; border-radius:8px; border:1px solid var(--border);
+           background:var(--card); color:var(--text); font-size:13px; }
+  .row2 { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+  input[type=range] { width:100%; accent-color:var(--accent); }
+  .stage { position:relative; background:#060608; border:1px solid var(--border); border-radius:14px; overflow:hidden; }
+  .stage img { display:block; width:100%; aspect-ratio:16/9; object-fit:contain; background:#060608; }
+  .hud { position:absolute; left:14px; top:12px; display:flex; gap:8px; }
+  .chip { font-size:11px; padding:4px 9px; border-radius:6px; background:rgba(8,8,10,.72); border:1px solid rgba(214,168,104,.4);
+          color:var(--accent2); letter-spacing:.06em; }
+  .busy { position:absolute; right:14px; top:12px; font-size:11px; color:var(--muted); opacity:0; transition:opacity .2s; }
+  .busy.on { opacity:1; }
+  .transport { display:flex; align-items:center; gap:12px; margin-top:14px; padding:12px 16px; }
+  .btn { padding:9px 16px; border-radius:9px; border:1px solid var(--border); background:var(--card); color:var(--text);
+         cursor:pointer; font-size:13px; }
+  .btn:hover { border-color:#4a4656; }
+  .btn.primary { background:linear-gradient(180deg,#9a7136,#74531f); border-color:#b98a48; color:#fff; font-weight:600; }
+  .btn:disabled { opacity:.5; cursor:progress; }
+  .transport input[type=range] { flex:1; }
+  .time { font-variant-numeric: tabular-nums; color:var(--muted); font-size:12px; width:80px; }
+  .export { margin-top:14px; display:grid; grid-template-columns: 1fr 1fr 1fr 1fr auto; gap:12px; align-items:end; }
+  .desc { margin:14px 4px 0; color:var(--muted); font-size:13px; }
+  .status { margin-top:8px; font-size:12px; color:var(--accent2); min-height:16px; }
+  @media (max-width: 980px) { main { grid-template-columns: 1fr; } .export { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><h1>ISOBUILD</h1><small>studio · isometric architecture, monuments &amp; city-block dioramas</small></div>
+  <div class="badge">CPU · NumPy · v1.0.0</div>
+</header>
+<main>
+  <aside class="panel">
+    <h2>Presets</h2>
+    <div class="plist" id="presets"></div>
+    <h2>Light &amp; construction</h2>
+    <div class="control"><label>Time of day <strong id="v_tod">hero</strong></label><input type="range" id="tod" min="0" max="1" step="0.01" value="0.45"></div>
+    <div class="control"><label>Build progress <strong id="v_build">100%</strong></label><input type="range" id="build" min="0" max="1" step="0.01" value="1"></div>
+    <div class="row2">
+      <div class="control"><label>Seed</label><input type="number" id="seed" value="1" step="1"></div>
+      <div class="control"><label>&nbsp;</label><button class="btn" id="reset" style="width:100%">Hero light</button></div>
+    </div>
+    <label style="font-size:12px;color:var(--muted)"><input type="checkbox" id="anim_build" checked> animate construction on export</label><br>
+    <label style="font-size:12px;color:var(--muted)"><input type="checkbox" id="anim_sweep" checked> animate day-to-night sweep on export</label>
+  </aside>
+  <section>
+    <div class="stage">
+      <img id="view" alt="isometric diorama preview" />
+      <div class="hud"><span class="chip" id="chip_preset">roman-basilica</span><span class="chip" id="chip_light">day</span></div>
+      <div class="busy" id="busy">rendering…</div>
+    </div>
+    <div class="panel transport">
+      <button class="btn" id="play">▶ Build &amp; light</button>
+      <input type="range" id="time" min="0" max="1" step="0.005" value="1">
+      <span class="time" id="tlabel">loop 100%</span>
+    </div>
+    <div class="panel export">
+      <div class="control"><label>Format</label><select id="fmt"><option value="png">PNG still</option><option value="mp4">MP4 (H.264)</option><option value="gif">GIF loop</option></select></div>
+      <div class="control"><label>Resolution</label><select id="res"><option>640x360</option><option selected>1280x720</option><option>1920x1080</option><option>1080x1080</option><option>1080x1920</option></select></div>
+      <div class="control"><label>Duration (s)</label><input type="number" id="dur" value="8" min="1" max="30" step="1"></div>
+      <div class="control"><label>FPS</label><input type="number" id="fps" value="24" min="4" max="60" step="1"></div>
+      <button class="btn primary" id="export">Export</button>
+    </div>
+    <div class="desc" id="desc"></div>
+    <div class="status" id="status"></div>
+  </section>
+</main>
+<script>
+let meta = null, preset = "roman-basilica", heroMode = true, seq = 0, timer = null, playing = null;
+const $ = (id) => document.getElementById(id);
+function params() {
+  const q = new URLSearchParams({preset, seed: $("seed").value || "1", progress: $("build").value});
+  if (!heroMode) q.set("tod", $("tod").value);
+  return q;
+}
+let pending = null;
+function refresh() {
+  if (pending) clearTimeout(pending);
+  pending = setTimeout(doRefresh, 60);
+}
+function doRefresh() {
+  const my = ++seq;
+  $("busy").classList.add("on");
+  const img = new Image();
+  img.onload = () => { if (my === seq) { $("view").src = img.src; $("busy").classList.remove("on");
+      const light = img.light; if (light) $("chip_light").textContent = light; } };
+  fetch("/api/frame?" + params().toString()).then(r => { const l = r.headers.get("X-Light"); return r.blob().then(b => [b, l]); })
+    .then(([b, l]) => { img.light = l; img.src = URL.createObjectURL(b); });
+}
+function setPreset(p) {
+  preset = p;
+  document.querySelectorAll(".pbtn").forEach(b => b.classList.toggle("active", b.dataset.p === p));
+  $("chip_preset").textContent = p;
+  const info = meta.presets.find(x => x.name === p);
+  $("desc").textContent = info.title + " — " + info.subtitle;
+  heroMode = true; $("v_tod").textContent = "hero"; $("tod").value = info.hero_tod.toFixed(2);
+  $("build").value = 1; $("v_build").textContent = "100%";
+  refresh();
+}
+fetch("/api/meta").then(r => r.json()).then(m => {
+  meta = m;
+  m.presets.forEach((p, i) => {
+    const b = document.createElement("button");
+    b.className = "pbtn"; b.dataset.p = p.name;
+    b.innerHTML = '<span class="n">' + String(i + 1).padStart(2, "0") + '</span><span>' + p.title + '</span>';
+    b.onclick = () => setPreset(p.name);
+    $("presets").appendChild(b);
+  });
+  setPreset(preset);
+});
+$("tod").oninput = () => { heroMode = false; $("v_tod").textContent = todLabel(+$("tod").value); refresh(); };
+$("build").oninput = () => { $("v_build").textContent = Math.round($("build").value * 100) + "%"; refresh(); };
+$("seed").onchange = refresh;
+$("reset").onclick = () => { heroMode = true; $("v_tod").textContent = "hero"; $("build").value = 1; $("v_build").textContent = "100%"; refresh(); };
+function todLabel(t) { const h = t * 24; return String(Math.floor(h)).padStart(2, "0") + ":" + String(Math.floor((h % 1) * 60)).padStart(2, "0"); }
+function smooth(t) { t = Math.min(1, Math.max(0, t)); return t * t * (3 - 2 * t); }
+function state(u) {
+  const hero = heroMode ? meta.presets.find(x => x.name === preset).hero_tod : +$("tod").value;
+  const p = $("anim_build").checked ? smooth(u / 0.42) : 1;
+  let tod = hero;
+  if ($("anim_sweep").checked) {
+    if (u < 0.52) tod = hero;
+    else if (u < 0.80) tod = hero + (0.86 - hero) * smooth((u - 0.52) / 0.28);
+    else if (u < 0.88) tod = 0.86;
+    else tod = 0.86 + (hero - 0.86) * smooth((u - 0.88) / 0.12);
+  }
+  return [p, tod];
+}
+$("time").oninput = () => {
+  const u = +$("time").value;
+  $("tlabel").textContent = "loop " + Math.round(u * 100) + "%";
+  const [p, tod] = state(u);
+  $("build").value = p; $("v_build").textContent = Math.round(p * 100) + "%";
+  heroMode = false; $("tod").value = tod.toFixed(2); $("v_tod").textContent = todLabel(tod);
+  refresh();
+};
+$("play").onclick = () => {
+  if (playing) { clearInterval(playing); playing = null; $("play").textContent = "▶ Build & light"; return; }
+  $("play").textContent = "❚❚ Pause";
+  let u = 0;
+  playing = setInterval(() => {
+    u += 0.02;
+    if (u > 1) { u = 1; clearInterval(playing); playing = null; $("play").textContent = "▶ Build & light"; }
+    $("time").value = u; $("time").oninput();
+  }, 160);
+};
+$("export").onclick = async () => {
+  $("export").disabled = true; $("status").textContent = "Rendering export… this can take a minute for animations.";
+  try {
+    const body = {preset, seed: +($("seed").value || 1), format: $("fmt").value, resolution: $("res").value,
+      duration: +$("dur").value, fps: +$("fps").value, progress: +$("build").value,
+      build: $("anim_build").checked, sweep: $("anim_sweep").checked};
+    if (!heroMode) body.tod = +$("tod").value;
+    const r = await fetch("/api/export", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+    if (!r.ok) throw new Error(await r.text());
+    const blob = await r.blob();
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob); a.download = preset + "." + body.format; a.click();
+    $("status").textContent = "Exported " + a.download;
+  } catch (e) { $("status").textContent = "Export failed: " + e.message; }
+  $("export").disabled = false;
+};
+</script>
+</body>
+</html>
+"""
+
+
+def meta() -> dict:
+    presets = []
+    for name in PRESET_NAMES:
+        scene = build_scene(name, 0)
+        presets.append({"name": name, "title": PRESET_INFO[name]["title"],
+                        "subtitle": PRESET_INFO[name]["subtitle"], "hero_tod": scene.hero_tod})
+    return {"presets": presets, "version": "1.0.0"}
+
+
+def _q(query: dict, key: str, default=None):
+    vals = query.get(key)
+    return vals[0] if vals else default
+
+
+def render_preview(query: dict) -> tuple[bytes, str]:
+    preset = _q(query, "preset", "roman-basilica")
+    seed = int(_q(query, "seed", 1))
+    tod = _q(query, "tod")
+    tod = None if tod in (None, "") else float(tod)
+    progress = float(_q(query, "progress", 1.0))
+    img = render_still(preset, width=PREVIEW_W, height=PREVIEW_H, seed=seed, tod=tod, progress=progress,
+                       supersample=2)
+    scene = build_scene(preset, seed)
+    label = lighting_for(scene.hero_tod if tod is None else tod).label
+    buf = io.BytesIO()
+    img.save(buf, "PNG")
+    return buf.getvalue(), label
+
+
+def export_bytes(body: dict) -> tuple[bytes, str, str]:
+    preset = str(body.get("preset", "roman-basilica"))
+    fmt = str(body.get("format", "png"))
+    if fmt not in ("png", "gif", "mp4"):
+        raise ValueError("format must be png, gif or mp4")
+    w, h = (int(v) for v in str(body.get("resolution", "1280x720")).lower().split("x"))
+    tod = body.get("tod")
+    with tempfile.TemporaryDirectory(prefix="isobuild-studio-") as tmp:
+        out = Path(tmp) / f"export.{fmt}"
+        render_to_file(out, preset, fmt=fmt, width=w, height=h, duration=float(body.get("duration", 8)),
+                       fps=float(body.get("fps", 24)), seed=int(body.get("seed", 1)),
+                       tod=None if tod is None else float(tod), progress=float(body.get("progress", 1.0)),
+                       build=bool(body.get("build", True)), sweep=bool(body.get("sweep", True)))
+        data = out.read_bytes()
+    ctype = {"png": "image/png", "gif": "image/gif", "mp4": "video/mp4"}[fmt]
+    return data, f"{preset}.{fmt}", ctype
+
+
+def create_studio_server(host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPServer:
+    lock = threading.Lock()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args) -> None:  # quiet
+            pass
+
+        def _send(self, data: bytes, ctype: str, status: HTTPStatus = HTTPStatus.OK,
+                  filename: str | None = None, extra: dict | None = None) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            if filename:
+                self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self) -> None:
+            url = urlparse(self.path)
+            try:
+                if url.path in ("/", "/index.html"):
+                    self._send(_STUDIO_HTML.encode("utf-8"), "text/html; charset=utf-8")
+                elif url.path == "/api/meta":
+                    self._send(json.dumps(meta()).encode(), "application/json")
+                elif url.path == "/api/frame":
+                    with lock:
+                        png, label = render_preview(parse_qs(url.query))
+                    self._send(png, "image/png", extra={"X-Light": label})
+                else:
+                    self._send(b"not found", "text/plain", HTTPStatus.NOT_FOUND)
+            except (ValueError, KeyError) as exc:
+                self._send(f"bad request: {exc}".encode(), "text/plain", HTTPStatus.BAD_REQUEST)
+
+        def do_POST(self) -> None:
+            url = urlparse(self.path)
+            if url.path != "/api/export":
+                self._send(b"not found", "text/plain", HTTPStatus.NOT_FOUND)
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length) or b"{}")
+                with lock:
+                    data, filename, ctype = export_bytes(body)
+                self._send(data, ctype, filename=filename)
+            except (ValueError, KeyError, RuntimeError) as exc:
+                self._send(f"bad request: {exc}".encode(), "text/plain", HTTPStatus.BAD_REQUEST)
+
+    return ThreadingHTTPServer((host, port), Handler)
+
+
+def serve(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = False) -> None:
+    server = create_studio_server(host, port)
+    url = f"http://{host}:{server.server_address[1]}/"
+    print(f"isobuild studio: {url}  (Ctrl+C to stop)")
+    if open_browser:
+        threading.Timer(0.4, lambda: webbrowser.open(url)).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
