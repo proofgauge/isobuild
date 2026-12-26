@@ -336,16 +336,23 @@ def shadow_mask(scene: Scene, progress: float, light: Lighting, scale: float, ox
     return mask
 
 
-def _background(w: int, h: int, light: Lighting) -> np.ndarray:
+def _background(w: int, h: int, light: Lighting) -> Image.Image:
+    """Draw the vignette in bands, keeping float buffers off the full canvas."""
     t = np.linspace(0, 1, h)[:, None]
     top = np.array(light.bg_top, dtype=float)
     bot = np.array(light.bg_bottom, dtype=float)
     col = top[None, :] * (1 - t) + bot[None, :] * t
-    img = np.repeat(col[:, None, :], w, axis=1)
-    yy, xx = np.mgrid[0:h, 0:w]
-    r = np.sqrt(((xx - w / 2) / (w / 2)) ** 2 + ((yy - h / 2) / (h / 2)) ** 2)
-    img *= (1 - 0.18 * np.clip(r - 0.3, 0, 1) ** 1.5)[..., None]
-    return img
+    x2 = ((np.arange(w) - w / 2) / (w / 2)) ** 2
+    y2 = ((np.arange(h) - h / 2) / (h / 2)) ** 2
+    canvas = Image.new("RGB", (w, h))
+    rows = max(1, 65536 // w)
+    for y in range(0, h, rows):
+        r = np.sqrt(x2[None, :] + y2[y:y+rows, None])
+        scale = 1 - 0.18 * np.clip(r - 0.3, 0, 1) ** 1.5
+        band = col[y:y+rows, None, :] * scale[..., None]
+        np.clip(band, 0, 255, out=band)
+        canvas.paste(Image.fromarray(band.astype(np.uint8)), (0, y))
+    return canvas
 
 
 def plinth_faces(scene: Scene) -> list[Face]:
@@ -399,9 +406,10 @@ def render(scene: Scene, width: int = 1280, height: int = 720, *, tod: float | N
         raise ValueError("tod and progress must be in [0, 1]")
     ss = supersample
     W, H = width * ss, height * ss
+    if W * H > 7680 * 4320 * 9:
+        raise ValueError("supersampled image exceeds the 8K at 3x raster budget")
     scale, ox, oy = fit_projection(scene, W, H, zoom, ground)
     light = lighting_for(hero)
-    bg = _background(W, H, light)
     e = scene.extent
     groups: list[tuple[Element, bool]] = [
         (Element(plinth_faces(scene), layer=PLINTH, grow="none", shadow=False), True)]
@@ -436,8 +444,8 @@ def render(scene: Scene, width: int = 1280, height: int = 720, *, tod: float | N
     shadow = ImageChops.multiply(shadow, top_mask).point(lambda v: round(v * light.shadow_alpha))
     # Pillow blends RGBA drawing on RGB. Drawing on RGBA would replace pixels,
     # losing the fade when the final image drops the alpha channel.
-    img = Image.fromarray(bg.clip(0, 255).astype(np.uint8))
-    del bg
+    del top_mask
+    img = _background(W, H, light)
     shadow_pending = True
 
     items.sort(key=lambda it: (it[5], it[0], it[6]))

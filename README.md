@@ -100,6 +100,33 @@ FFmpeg with the corresponding encoders. Studio uses the selected aspect ratio
 at preview resolution. Scrubbing affects still exports and leaves the animation
 target and initial lighting intact.
 
+### Large renders and reliable files
+
+GIF palette generation counts every source frame. In a two-frame red/blue
+check, the earlier difference palette on FFmpeg 7 produced red twice. Both
+colors now survive the round trip. The encoder also handles folders containing
+`%` without interpreting the folder name as part of the frame pattern.
+Sheets and rendered files replace the destination only after success.
+Use a regular output file. Symbolic links are rejected.
+
+```sh
+python -m pytest -q tests/test_raster_budget.py
+isobuild demo --width 320 --fps 8 -o '100% ready/demo.gif'
+```
+
+The montage streams frames into the encoder and retains the next scene's
+opening image for transitions. Even short montages show the initial
+foundation. Use a GIF filename, 1–100 fps and a width of 32–7680 pixels.
+Identical consecutive animation states reuse one render while yielding
+independent images and reporting progress for every frame.
+
+The vignette uses narrow bands. On a 1920×1080 background, measured peak
+Python and NumPy allocations fell from 126.6 to 4.14 MiB with identical
+RGB pixels. This excludes Pillow's native canvas, masks, geometry and the
+encoder. Supersampling multiplies pixel count by the square of its factor.
+A single internal raster is limited to 7680 × 4320 × 9 pixels. Lower
+`--supersample` first on machines with limited RAM.
+
 ## Python API
 
 ```python

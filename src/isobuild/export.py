@@ -42,8 +42,24 @@ def infer_format(output: str | Path, fmt: str | None = None) -> str:
 
 
 def _check_size(width: int, height: int) -> None:
+    if type(width) is not int or type(height) is not int:
+        raise ValueError("width and height must be integers")
     if width < 16 or height < 16 or width > 7680 or height > 4320:
         raise ValueError("resolution must be between 16x16 and 7680x4320")
+
+
+def _check_output(out: Path) -> None:
+    if out.is_symlink() or (out.exists() and not out.is_file()):
+        raise ValueError("output must be a regular file")
+    out.parent.mkdir(parents=True, exist_ok=True)
+
+
+def _save_image(img: Image.Image, out: Path, fmt: str) -> None:
+    _check_output(out)
+    with tempfile.TemporaryDirectory(prefix="isobuild-", dir=out.parent) as tmp:
+        staged = Path(tmp) / "image"
+        img.save(staged, format=fmt, optimize=True)
+        staged.replace(out)
 
 
 def _smooth(t: float) -> float:
@@ -99,17 +115,35 @@ def iter_frames(preset: str = "roman-basilica", *, width: int = 1280, height: in
     n = frame_count(duration, fps)
     scene = build_scene(get_preset(preset), seed)
     hero = scene.hero_tod if tod is None else tod
-    for i in range(n):
-        p, t = animation_state(i / n, hero, build=build, sweep=sweep,
+
+    def state(i):
+        return animation_state(i / n, hero, build=build, sweep=sweep,
                                build_progress=build_progress, loop=loop)
-        yield render(scene, width, height, tod=t, progress=p, supersample=supersample)
+
+    current = state(0)
+    cached = None
+    for i in range(n):
+        if cached is None:
+            p, t = current
+            cached = render(scene, width, height, tod=t, progress=p, supersample=supersample)
+        following = state(i + 1) if i + 1 < n else None
+        if following == current:
+            yield cached.copy()  # callers may draw on or close the image
+        else:
+            yield cached
+            cached = None
+        current = following
         if progress is not None:
             progress(i + 1, n)
 
 
 def _ffmpeg(*args: str) -> None:
+    # image2 interprets percent signs anywhere in its input path as sequence
+    # syntax. Keep the user-selected parent out of every FFmpeg filename.
+    output = Path(args[-1])
     try:
-        subprocess.run(["ffmpeg", "-v", "error", "-y", *args], check=True, capture_output=True)
+        subprocess.run(["ffmpeg", "-v", "error", "-y", *args[:-1], output.name],
+                       cwd=output.parent, check=True, capture_output=True)
     except subprocess.CalledProcessError as exc:
         raise RuntimeError(f"ffmpeg failed ({exc.returncode}) {exc.stderr.decode(errors='replace').strip()}") from exc
 
@@ -127,6 +161,8 @@ def encode_frames(frames: Iterable[Image.Image], out: Path, kind: str, fps: floa
         raise ValueError("GIF frame delays must fit in 1 to 65535 centiseconds")
     _require_ffmpeg()
     out = Path(out)
+    infer_format(out, kind)
+    _check_output(out)
     with tempfile.TemporaryDirectory(prefix="isobuild-", dir=out.parent) as tmp:
         seq = Path(tmp)
         count = 0
@@ -138,19 +174,22 @@ def encode_frames(frames: Iterable[Image.Image], out: Path, kind: str, fps: floa
             frame.convert("RGB").save(seq / f"frame_{count:05d}.png", compress_level=1)
         if count == 0:
             raise ValueError("animation requires at least one frame")
-        source = ["-framerate", str(fps), "-i", str(seq / "frame_%05d.png")]
+        source = ["-framerate", str(fps), "-i", "frame_%05d.png"]
         staged = seq / f"output.{kind}"
         if kind == "mp4":
             _ffmpeg(*source, "-c:v", "libx264", "-preset", "slow", "-crf", "16", "-pix_fmt",
                     "yuv420p", "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-movflags", "+faststart",
                     str(staged))
         else:
-            # Two passes avoid holding an entire uncompressed movie while computing the palette.
+            # Two passes keep memory bounded. Count every frame, including
+            # colors introduced only on the final frame of a short sequence.
             palette = str(seq / "palette.png")
-            _ffmpeg(*source, "-vf", "palettegen=stats_mode=diff", "-frames:v", "1", palette)
+            _ffmpeg(*source, "-vf", "palettegen=stats_mode=full", "-frames:v", "1", palette)
             delay = _gif_ticks(count, fps) - _gif_ticks(count - 1, fps)
-            _ffmpeg(*source, "-i", palette, "-lavfi", "paletteuse=dither=sierra2_4a:diff_mode=rectangle",
+            _ffmpeg(*source, "-i", "palette.png", "-lavfi", "paletteuse=dither=sierra2_4a:diff_mode=rectangle",
                     "-loop", "0", "-final_delay", str(delay), str(staged))
+        if not staged.is_file() or staged.stat().st_size == 0:
+            raise RuntimeError("ffmpeg produced no video")
         staged.replace(out)
     return count
 
@@ -164,15 +203,12 @@ def render_to_file(output: str | Path, preset: str = "roman-basilica", *, fmt: s
     """Render a still or animation to ``output`` and return a small report dict."""
     out = Path(output)
     kind = infer_format(out, fmt)
-    out.parent.mkdir(parents=True, exist_ok=True)
+    _check_output(out)
     started = _time.perf_counter()
     if kind == "png":
         img = render_still(preset, width=width, height=height, seed=seed, tod=tod, progress=progress,
                            supersample=3 if supersample is None else supersample)
-        with tempfile.TemporaryDirectory(prefix="isobuild-", dir=out.parent) as tmp:
-            staged = Path(tmp) / "output.png"
-            img.save(staged, format="PNG", optimize=True)
-            staged.replace(out)
+        _save_image(img, out, "PNG")
         frames = 1
         actual_duration = 0.0
     else:
