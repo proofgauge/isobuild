@@ -41,7 +41,8 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--tod", type=unit_float, default=None,
                    help="time of day 0..1 (0 = midnight, 0.5 = noon; default: preset hero light)")
     r.add_argument("--build-progress", type=unit_float, default=1.0,
-                   help="construction progress 0..1 for stills (foundation, walls, roof, details)")
+                   help="construction progress 0..1 for stills and animation target")
+    r.add_argument("--loop", action="store_true", help="reverse construction at the end")
     r.add_argument("--no-build", action="store_true", help="animations: skip the construction phase")
     r.add_argument("--no-sweep", action="store_true", help="animations: keep the lighting fixed")
     r.add_argument("--duration", type=float, default=8.0, help="animation length in seconds")
@@ -86,7 +87,7 @@ def main(argv: list[str] | None = None) -> int:
             report = render_to_file(
                 args.output, args.preset, fmt=args.format, width=w, height=h, duration=args.duration,
                 fps=args.fps, seed=args.seed, tod=args.tod, progress=args.build_progress,
-                build=not args.no_build, sweep=not args.no_sweep, supersample=args.supersample,
+                loop=args.loop, build=not args.no_build, sweep=not args.no_sweep, supersample=args.supersample,
                 on_frame=on_frame,
             )
             if args.progress:
@@ -114,7 +115,7 @@ def main(argv: list[str] | None = None) -> int:
             for name in PRESET_NAMES:
                 info = PRESET_INFO[name]
                 print(f"{name:<18} {info['title']} — {info['subtitle']}")
-    except (ValueError, RuntimeError) as exc:
+    except (ValueError, RuntimeError, OSError) as exc:
         print(f"isobuild: error: {exc}", file=sys.stderr)
         return 2
     return 0

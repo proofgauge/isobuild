@@ -5,7 +5,7 @@ Pure CPU Python (NumPy + Pillow + ffmpeg), no GPU, no external assets.
 
 ![demo](docs/demo.gif)
 
-`isobuild` draws miniature architectural dioramas in crisp 2:1 isometric projection.
+`isobuild` draws miniature architectural dioramas in a fixed 30° axonometric projection.
 Every building is assembled from polyhedra (boxes, prisms, cylinders, pyramids, gabled
 and curved roofs) and painted back-to-front with the painter's algorithm, with
 supersampled anti-aliasing, directional sunlight that moves through the day, ambient
@@ -51,8 +51,9 @@ isobuild render   render a still (PNG) or animation (GIF/MP4)
   -f, --format FMT         override the format inferred from the extension
   --seed N                 scene seed
   --tod T                  time of day 0..1 (0 = midnight, 0.5 = noon; default: preset hero light)
-  --build-progress P       construction progress 0..1 for stills
-  --no-build               animations: skip the construction phase
+  --build-progress P       still progress or animation target, 0..1
+  --no-build               hold the requested progress throughout the clip
+  --loop                   reverse construction over the final 12%
   --no-sweep               animations: keep the lighting fixed
   --duration S --fps F     animation length and frame rate
   --resolution WxH         e.g. 1920x1080
@@ -65,8 +66,39 @@ isobuild studio   local dark-mode Web UI (--host, --port, --open)
 isobuild list     list presets
 ```
 
-Animations are seamless loops: construction from 0 to 42 %, a hold, a day-to-night
-light sweep, a hold at night, then a return to the hero light.
+Construction reaches the target at 42%. Lighting sweeps from 52% to 80%,
+holds at night and returns to the original light from 88%. By default the
+finished structure stays visible until playback restarts. Use `--loop` for
+reverse construction during the lighting return. GIF playback repeats in
+either case. Short clips sample fewer stages.
+
+At default zoom the camera fits projected vertices of the finished model and
+its base within a 5% margin on every side. This keeps framing fixed as the
+building grows. Soft shadows use approximate ground-plane silhouettes.
+Fading polygons blend over the underlying layers. The gallery above was
+rendered with earlier settings.
+
+### Reproduce the framing and export checks
+
+```sh
+python -m pip install -e '.[dev]'
+python -m pytest -q tests/test_projection.py
+isobuild render -p modern-skyline -o skyline.png --resolution 320x180
+isobuild render -p modern-skyline -o stages.mp4 --resolution 321x181 --duration 1 --fps 12 --build-progress 0.6 --loop --json
+```
+
+The skyline's top vertex at 320×180 previously projected to y = −14.14 px.
+It now projects to y = 9 px. At 321×181 the MP4 encoder pads the right and
+bottom edges to 322×182 for 4:2:0 playback. The JSON report includes requested
+and encoded dimensions and timing. Timing follows the rounded frame count
+and GIF delays use centiseconds. Players can impose their own minimum delay.
+
+Animation export stages PNG frames on disk beside the destination, so leave
+space for a full sequence. GIF uses two passes for its shared palette.
+The output is replaced after successful encoding. GIF and MP4 checks require
+FFmpeg with the corresponding encoders. Studio uses the selected aspect ratio
+at preview resolution. Scrubbing affects still exports and leaves the animation
+target and initial lighting intact.
 
 ## Python API
 

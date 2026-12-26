@@ -6,7 +6,7 @@ import math
 from dataclasses import dataclass
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
 from isobuild.geometry import FOUNDATION, LAYER_WINDOWS, PLINTH, Element, Face, Scene, box, hexc
 
@@ -310,15 +310,15 @@ def shadow_mask(scene: Scene, progress: float, light: Lighting, scale: float, ox
     draw = ImageDraw.Draw(mask)
     lx, ly, lz = light.sun_dir
     lz = max(lz, 0.22)
+    silhouettes = []
     for el in scene.elements:
         if not el.shadow or el.layer == PLINTH:
             continue
         p = element_progress(el, progress)
         if p <= 0:
             continue
-        pts = []
-        for f, _ in visible_faces(el, p):
-            pts.extend(f.pts)
+        faces = visible_faces(el, p)
+        pts = [pt for face, _ in faces for pt in face.pts]
         if not pts:
             continue
         proj = []
@@ -329,7 +329,10 @@ def shadow_mask(scene: Scene, progress: float, light: Lighting, scale: float, ox
             foot.append(project((x, y, 0.0), scale, ox, oy))
         hull = _hull(proj + foot)
         if len(hull) >= 3:
-            draw.polygon(hull, fill=255)
+            silhouettes.append((round(255 * faces[0][1]), hull))
+    # Draw strongest last so a fading object cannot erase a solid shadow.
+    for opacity, hull in sorted(silhouettes, key=lambda pair: pair[0]):
+        draw.polygon(hull, fill=opacity)
     return mask
 
 
@@ -369,31 +372,37 @@ def painter_order(elements: list[Element]) -> list[int]:
 # main render
 # ------------------------------------------------------------------------------------------
 
+def fit_projection(scene: Scene, width: int, height: int, zoom: float = 1.0,
+                   ground: list[Face] | None = None) -> tuple[float, float, float]:
+    """Fit the finished model once in camera space, independent of build progress."""
+    if not math.isfinite(zoom) or zoom <= 0:
+        raise ValueError("zoom must be finite and positive")
+    faces = plinth_faces(scene) + list(ground or [])
+    faces.extend(f for el in scene.elements for f in el.faces)
+    xy = [project(pt, 1.0, 0, 0) for face in faces for pt in face.pts]
+    xs, ys = zip(*xy, strict=True)
+    left, right = min(xs), max(xs)
+    top, bottom = min(ys), max(ys)
+    scale = 0.90 * min(width / (right - left), height / (bottom - top)) * zoom
+    return scale, (width - (left + right) * scale) / 2, (height - (top + bottom) * scale) / 2
+
+
 def render(scene: Scene, width: int = 1280, height: int = 720, *, tod: float | None = None,
            progress: float = 1.0, supersample: int = 3, zoom: float = 1.0, ao: bool = True,
            ground: list[Face] | None = None) -> Image.Image:
     """Render a scene to a PIL RGB image."""
-    ss = max(1, int(supersample))
+    for value in (width, height, supersample):
+        if type(value) is not int or value < 1:
+            raise ValueError("width, height and supersample must be positive integers")
+    hero = scene.hero_tod if tod is None else tod
+    if not (0 <= hero <= 1 and 0 <= progress <= 1):
+        raise ValueError("tod and progress must be in [0, 1]")
+    ss = supersample
     W, H = width * ss, height * ss
-    light = lighting_for(scene.hero_tod if tod is None else tod)
+    scale, ox, oy = fit_projection(scene, W, H, zoom, ground)
+    light = lighting_for(hero)
     bg = _background(W, H, light)
-
     e = scene.extent
-    d = scene.plinth_depth
-    all_pts = [p for el in scene.elements for f in el.faces for p in f.pts]
-    top_z = max([p[2] for p in all_pts] + [4.0])
-    corners = [(x, y, z) for x in (-e, e) for y in (-e, e) for z in (-d, 0.0)]
-    corners += [(0, 0, top_z)]
-    proj = [project(c, 1.0, 0, 0) for c in corners]
-    xs = [p[0] for p in proj]
-    ys = [p[1] for p in proj]
-    span_x = max(xs) - min(xs)
-    span_y = max(ys) - min(ys)
-    scale = min(W * 0.90 / span_x, H * 0.90 / span_y) * zoom
-    ox = W / 2 - (max(xs) + min(xs)) / 2 * scale
-    oy = H / 2 - (max(ys) + min(ys)) / 2 * scale
-
-    progress = min(1.0, max(0.0, progress))
     groups: list[tuple[Element, bool]] = [
         (Element(plinth_faces(scene), layer=PLINTH, grow="none", shadow=False), True)]
     if ground:
@@ -406,7 +415,7 @@ def render(scene: Scene, width: int = 1280, height: int = 720, *, tod: float | N
     complete = [el for el in scene.elements if element_progress(el, progress) >= 0.999]
     grid = OcclusionGrid(complete, extent=e + 3) if ao else None
 
-    items: list[tuple[float, int, Face, float, bool]] = []
+    items: list[tuple[float, int, Face, float, bool, int, int]] = []
     order = 0
     for elem_rank, (el, is_base) in enumerate(groups, start=1):
         p = 1.0 if is_base else element_progress(el, progress)
@@ -424,16 +433,20 @@ def render(scene: Scene, width: int = 1280, height: int = 720, *, tod: float | N
         [project(c, scale, ox, oy) for c in [(-e, -e, 0), (e, -e, 0), (e, e, 0), (-e, e, 0)]], fill=255)
     blur = max(1.0, scale * (0.08 + 0.22 * (1 - light.sun_dir[2])))
     shadow = shadow.filter(ImageFilter.GaussianBlur(blur))
-    sh = np.asarray(shadow, dtype=float) / 255.0 * (np.asarray(top_mask, dtype=float) / 255.0)
-    scol = np.array(hexc("#23243a"), dtype=float) * 255
-    a = (sh * light.shadow_alpha)[..., None]
-    bg = bg * (1 - a) + scol * a
-    img = Image.fromarray(bg.clip(0, 255).astype(np.uint8), "RGB").convert("RGBA")
+    shadow = ImageChops.multiply(shadow, top_mask).point(lambda v: round(v * light.shadow_alpha))
+    # Pillow blends RGBA drawing on RGB. Drawing on RGBA would replace pixels,
+    # losing the fade when the final image drops the alpha channel.
+    img = Image.fromarray(bg.clip(0, 255).astype(np.uint8))
+    del bg
+    shadow_pending = True
 
     items.sort(key=lambda it: (it[5], it[0], it[6]))
     draw = ImageDraw.Draw(img, "RGBA")
     lw = max(1, int(round(ss * 0.5)))
-    for _, _, f, alpha, _is_base, _rank, _fi in items:
+    for _, _, f, alpha, is_base, _rank, _fi in items:
+        if shadow_pending and not is_base:
+            img.paste((35, 36, 58), (0, 0, W, H), shadow)
+            shadow_pending = False
         rgb = shade(f, light)
         if grid is not None and not f.flat and f.bias < 0.5:
             rgb = tuple(c * grid.factor(f) for c in rgb)
@@ -445,7 +458,7 @@ def render(scene: Scene, width: int = 1280, height: int = 720, *, tod: float | N
             draw.polygon(pts, fill=col + (a8,), outline=edge + (a8,), width=lw)
         else:
             draw.polygon(pts, fill=col + (a8,))
-    out = img.convert("RGB")
+    out = img
     if ss > 1:
         out = out.resize((width, height), Image.LANCZOS)
     return out

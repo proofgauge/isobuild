@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import math
 import shutil
 import subprocess
 import tempfile
 import time as _time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 
 from PIL import Image
@@ -27,17 +28,16 @@ def _require_ffmpeg() -> None:
 
 
 def infer_format(output: str | Path, fmt: str | None = None) -> str:
-    if fmt:
-        if fmt not in FORMATS:
-            raise ValueError(f"unknown format {fmt!r}; choose from {', '.join(FORMATS)}")
-        return fmt
     ext = Path(output).suffix.lower()
-    if ext == ".png":
-        return "png"
-    if ext == ".gif":
-        return "gif"
-    if ext in (".mp4", ".m4v", ".mov"):
-        return "mp4"
+    known = {".png": "png", ".gif": "gif", ".mp4": "mp4", ".m4v": "mp4", ".mov": "mp4"}.get(ext)
+    if fmt is not None:
+        if fmt not in FORMATS:
+            raise ValueError(f"unknown format {fmt!r}, choose from {', '.join(FORMATS)}")
+        if known and fmt != known:
+            raise ValueError(f"format {fmt} conflicts with extension {ext}")
+        return fmt
+    if known:
+        return known
     raise ValueError(f"cannot infer format from {output!r}; pass --format png|gif|mp4")
 
 
@@ -52,15 +52,15 @@ def _smooth(t: float) -> float:
 
 
 def animation_state(u: float, hero_tod: float, *, build: bool = True, sweep: bool = True,
-                    night_tod: float = 0.86) -> tuple[float, float]:
-    """Map a normalised loop position u in [0, 1) to (build progress, time of day).
-
-    Timeline: layer-by-layer construction (0-42%), hold (42-52%), day-to-night sweep
-    (52-80%), hold at night (80-88%), then return to the hero light (88-100%) so the
-    loop is seamless.
-    """
-    u = u % 1.0
-    progress = _smooth(u / 0.42) if build else 1.0
+                    night_tod: float = 0.86, build_progress: float = 1.0,
+                    loop: bool = False) -> tuple[float, float]:
+    """Sample one cycle. Optional reverse construction closes the loop in its last 12%."""
+    if not math.isfinite(u) or not all(0 <= v <= 1 for v in (hero_tod, night_tod, build_progress)):
+        raise ValueError("animation phase must be finite and light and progress in [0, 1]")
+    u %= 1.0
+    progress = build_progress
+    if build:
+        progress *= _smooth((1 - u) / 0.12) if loop and u > 0.88 else _smooth(u / 0.42)
     if not sweep:
         return progress, hero_tod
     if u < 0.52:
@@ -75,8 +75,8 @@ def animation_state(u: float, hero_tod: float, *, build: bool = True, sweep: boo
 
 
 def frame_count(duration: float, fps: float) -> int:
-    if duration <= 0 or fps <= 0:
-        raise ValueError("duration and fps must be positive")
+    if duration <= 0 or fps <= 0 or not math.isfinite(duration * fps):
+        raise ValueError("duration and fps must be finite and positive")
     return max(1, int(round(duration * fps)))
 
 
@@ -91,55 +91,75 @@ def render_still(preset: str = "roman-basilica", *, width: int = 1280, height: i
 def iter_frames(preset: str = "roman-basilica", *, width: int = 1280, height: int = 720,
                 duration: float = 8.0, fps: float = 24.0, seed: int | None = None,
                 tod: float | None = None, build: bool = True, sweep: bool = True,
+                build_progress: float = 1.0, loop: bool = False,
                 supersample: int = 2, progress: Callable[[int, int], None] | None = None,
                 ) -> Iterator[Image.Image]:
-    """Yield frames of one seamless loop: construction, then a day-to-night light sweep."""
+    """Yield a cycle of construction and changing light without duplicating the endpoint."""
     _check_size(width, height)
     n = frame_count(duration, fps)
     scene = build_scene(get_preset(preset), seed)
     hero = scene.hero_tod if tod is None else tod
     for i in range(n):
-        p, t = animation_state(i / n, hero, build=build, sweep=sweep)
+        p, t = animation_state(i / n, hero, build=build, sweep=sweep,
+                               build_progress=build_progress, loop=loop)
         yield render(scene, width, height, tod=t, progress=p, supersample=supersample)
         if progress is not None:
             progress(i + 1, n)
 
 
-def _encode_mp4(seq_dir: Path, out: Path, fps: float) -> None:
+def _ffmpeg(*args: str) -> None:
+    try:
+        subprocess.run(["ffmpeg", "-v", "error", "-y", *args], check=True, capture_output=True)
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(f"ffmpeg failed ({exc.returncode}) {exc.stderr.decode(errors='replace').strip()}") from exc
+
+
+def _gif_ticks(n: int, fps: float) -> int:
+    return math.floor(n * 100 / fps + 0.5)
+
+
+def encode_frames(frames: Iterable[Image.Image], out: Path, kind: str, fps: float) -> int:
+    """Spool one frame at a time, then replace the destination after successful encoding."""
+    if kind not in ("mp4", "gif"):
+        raise ValueError("animation format must be mp4 or gif")
+    frame_count(1, fps)
+    if kind == "gif" and (fps > 100 or fps < 100 / 65535):
+        raise ValueError("GIF frame delays must fit in 1 to 65535 centiseconds")
     _require_ffmpeg()
-    cmd = [
-        "ffmpeg", "-v", "error", "-y", "-framerate", f"{fps}", "-i", str(seq_dir / "frame_%05d.png"),
-        "-c:v", "libx264", "-preset", "slow", "-crf", "16", "-pix_fmt", "yuv420p",
-        "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-movflags", "+faststart", str(out),
-    ]
-    subprocess.run(cmd, check=True, capture_output=True)
-
-
-def _encode_gif(seq_dir: Path, out: Path, fps: float) -> None:
-    _require_ffmpeg()
-    vf = ("split[a][b];[a]palettegen=max_colors=256:stats_mode=diff[p];"
-          "[b][p]paletteuse=dither=sierra2_4a:diff_mode=rectangle")
-    cmd = ["ffmpeg", "-v", "error", "-y", "-framerate", f"{fps}", "-i", str(seq_dir / "frame_%05d.png"),
-           "-vf", vf, "-loop", "0", str(out)]
-    subprocess.run(cmd, check=True, capture_output=True)
-
-
-def encode_frames(frames: list[Image.Image], out: Path, kind: str, fps: float) -> None:
-    _require_ffmpeg()
-    with tempfile.TemporaryDirectory(prefix="isobuild-") as tmp:
+    out = Path(out)
+    with tempfile.TemporaryDirectory(prefix="isobuild-", dir=out.parent) as tmp:
         seq = Path(tmp)
-        for i, frame in enumerate(frames):
-            frame.convert("RGB").save(seq / f"frame_{i:05d}.png", compress_level=1)
+        count = 0
+        size = None
+        for count, frame in enumerate(frames, start=1):
+            if size and frame.size != size:
+                raise ValueError("animation frames must have matching sizes")
+            size = frame.size
+            frame.convert("RGB").save(seq / f"frame_{count:05d}.png", compress_level=1)
+        if count == 0:
+            raise ValueError("animation requires at least one frame")
+        source = ["-framerate", str(fps), "-i", str(seq / "frame_%05d.png")]
+        staged = seq / f"output.{kind}"
         if kind == "mp4":
-            _encode_mp4(seq, out, fps)
+            _ffmpeg(*source, "-c:v", "libx264", "-preset", "slow", "-crf", "16", "-pix_fmt",
+                    "yuv420p", "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-movflags", "+faststart",
+                    str(staged))
         else:
-            _encode_gif(seq, out, fps)
+            # Two passes avoid holding an entire uncompressed movie while computing the palette.
+            palette = str(seq / "palette.png")
+            _ffmpeg(*source, "-vf", "palettegen=stats_mode=diff", "-frames:v", "1", palette)
+            delay = _gif_ticks(count, fps) - _gif_ticks(count - 1, fps)
+            _ffmpeg(*source, "-i", palette, "-lavfi", "paletteuse=dither=sierra2_4a:diff_mode=rectangle",
+                    "-loop", "0", "-final_delay", str(delay), str(staged))
+        staged.replace(out)
+    return count
 
 
 def render_to_file(output: str | Path, preset: str = "roman-basilica", *, fmt: str | None = None,
                    width: int = 1280, height: int = 720, duration: float = 8.0, fps: float = 24.0,
                    seed: int | None = None, tod: float | None = None, progress: float = 1.0,
-                   build: bool = True, sweep: bool = True, supersample: int | None = None,
+                   build: bool = True, sweep: bool = True, loop: bool = False,
+                   supersample: int | None = None,
                    on_frame: Callable[[int, int], None] | None = None) -> dict:
     """Render a still or animation to ``output`` and return a small report dict."""
     out = Path(output)
@@ -148,23 +168,30 @@ def render_to_file(output: str | Path, preset: str = "roman-basilica", *, fmt: s
     started = _time.perf_counter()
     if kind == "png":
         img = render_still(preset, width=width, height=height, seed=seed, tod=tod, progress=progress,
-                           supersample=supersample or 3)
-        img.save(out, optimize=True)
+                           supersample=3 if supersample is None else supersample)
+        with tempfile.TemporaryDirectory(prefix="isobuild-", dir=out.parent) as tmp:
+            staged = Path(tmp) / "output.png"
+            img.save(staged, format="PNG", optimize=True)
+            staged.replace(out)
         frames = 1
+        actual_duration = 0.0
     else:
-        imgs = list(iter_frames(preset, width=width, height=height, duration=duration, fps=fps, seed=seed,
-                                tod=tod, build=build, sweep=sweep, supersample=supersample or 2,
-                                progress=on_frame))
-        encode_frames(imgs, out, kind, fps)
-        frames = len(imgs)
+        imgs = iter_frames(preset, width=width, height=height, duration=duration, fps=fps, seed=seed,
+                           tod=tod, build=build, sweep=sweep, loop=loop, build_progress=progress,
+                           supersample=2 if supersample is None else supersample, progress=on_frame)
+        frames = encode_frames(imgs, out, kind, fps)
+        actual_duration = _gif_ticks(frames, fps) / 100 if kind == "gif" else frames / fps
+    size = (width + width % 2, height + height % 2) if kind == "mp4" else (width, height)
     return {
         "preset": get_preset(preset),
         "output": str(out),
         "format": kind,
         "frames": frames,
-        "resolution": f"{width}x{height}",
+        "requested_resolution": f"{width}x{height}",
+        "resolution": f"{size[0]}x{size[1]}",
         "fps": fps,
-        "duration": duration if kind != "png" else 0.0,
+        "requested_duration": duration if kind != "png" else 0.0,
+        "duration": actual_duration,
         "seconds": round(_time.perf_counter() - started, 3),
     }
 
