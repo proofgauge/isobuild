@@ -148,9 +148,33 @@ render_to_file("ziggurat.mp4", "ziggurat-temple", duration=8, fps=24)
 build-progress sliders for a live preview, play the build-and-light loop, and export
 PNG, GIF or MP4.
 
-## License
+**Hero light** restores the preset lighting while keeping your construction
+target. **Build & light** previews the timeline in 2% increments at a speed
+that depends on rendering time. Pause or scrub to pick a position for a PNG.
+Studio renders the PNG at the selected resolution with 3× supersampling.
+The smaller 2× preview can differ slightly at edges.
 
-MIT © proofgauge
+GIF and MP4 always render the full timeline. The browser accepts whole seconds
+from 1 to 30 and whole frame rates from 4 to 60 fps. Clear both animation
+checkboxes to hold progress and lighting throughout the clip. The Studio API
+accepts booleans, `0`/`1` and the strings `"false"`, `"true"`, `"0"` and `"1"`
+for `build`, `sweep` and `loop`.
+
+Enter a whole seed from 0 to 9007199254740991 in the browser. Export becomes
+available once the current preview loads. If a preview fails, correct the input
+or choose **Retry preview** to repeat the request with the same settings.
+
+### Check Studio exports
+
+With the development dependencies installed, run the following from the
+repository root. With FFmpeg available it checks a one-second, 4 fps,
+96×54 GIF of `ziggurat-temple` at 70% construction for unchanged pixels across
+frames when `build` and `sweep` are both `"0"`. With Node.js available it also
+exercises pause, retry and late preview responses using a simulated clock.
+
+```sh
+python -m pytest -q tests/test_studio_settings.py
+```
 
 ### Check keyboard access and preview sizing
 
@@ -166,3 +190,7 @@ node tests/check-studio.cjs http://127.0.0.1:8000/
 
 Set `STUDIO_BROWSER` to `firefox` or `webkit` to run the same test with the
 corresponding installed Playwright browser.
+
+## License
+
+MIT © proofgauge

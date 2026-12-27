@@ -98,8 +98,8 @@ button:focus-visible, a:focus-visible {
     <div class="control"><label for="tod">Time of day <strong id="v_tod">hero</strong></label><input type="range" id="tod" min="0" max="1" step="0.01" value="0.45"></div>
     <div class="control"><label for="build">Build progress <strong id="v_build">100%</strong></label><input type="range" id="build" min="0" max="1" step="0.01" value="1"></div>
     <div class="row2">
-      <div class="control"><label for="seed">Seed</label><input type="number" id="seed" value="1" step="1"></div>
-      <div class="control"><span aria-hidden="true">&nbsp;</span><button class="btn" id="reset" style="width:100%">Hero light</button></div>
+      <div class="control"><label for="seed">Seed</label><input type="number" id="seed" value="1" min="0" max="9007199254740991" step="1" required></div>
+      <div class="control"><span aria-hidden="true">&nbsp;</span><button class="btn" id="reset" disabled style="width:100%">Hero light</button></div>
     </div>
     <label style="font-size:12px;color:var(--muted)"><input type="checkbox" id="anim_build" checked> animate construction on export</label><br>
     <label style="font-size:12px;color:var(--muted)"><input type="checkbox" id="anim_sweep" checked> animate day-to-night sweep on export</label><br>
@@ -119,19 +119,31 @@ button:focus-visible, a:focus-visible {
     <div class="panel export">
       <div class="control"><label for="fmt">Format</label><select id="fmt"><option value="png">PNG still</option><option value="mp4">MP4 (H.264)</option><option value="gif">GIF loop</option></select></div>
       <div class="control"><label for="res">Resolution</label><select id="res"><option>640x360</option><option selected>1280x720</option><option>1920x1080</option><option>1080x1080</option><option>1080x1920</option></select></div>
-      <div class="control"><label for="dur">Duration (s)</label><input type="number" id="dur" value="8" min="1" max="30" step="1"></div>
-      <div class="control"><label for="fps">FPS</label><input type="number" id="fps" value="24" min="4" max="60" step="1"></div>
-      <button class="btn primary" id="export">Export</button>
+      <div class="control"><label for="dur">Duration (s)</label><input type="number" id="dur" value="8" min="1" max="30" step="1" required></div>
+      <div class="control"><label for="fps">FPS</label><input type="number" id="fps" value="24" min="4" max="60" step="1" required></div>
+      <button class="btn primary" id="export" disabled>Export</button>
     </div>
     <div class="desc" id="desc"></div>
-    <div class="status" id="status"></div>
+    <div class="status" id="status" role="status" aria-live="polite"></div>
+    <button class="btn" id="retry" hidden>Retry preview</button>
   </section>
 </main>
 <script>
 let meta = null, preset = "roman-basilica", heroMode = true, seq = 0, phase = null, playing = false;
+let previewReady = false, exporting = false;
 const $ = (id) => document.getElementById(id);
+function updateExport() {
+  $("export").disabled = exporting || !previewReady;
+}
+function seedValue() {
+  const seed = $("seed").valueAsNumber;
+  if (!$("seed").checkValidity() || !Number.isSafeInteger(seed)) {
+    throw new Error("Use a whole seed from 0 to 9007199254740991.");
+  }
+  return seed;
+}
 function params() {
-  const q = new URLSearchParams({preset, seed: $("seed").value || "1", progress: $("build").value});
+  const q = new URLSearchParams({preset, seed: seedValue(), progress: $("build").value});
   if (!heroMode) q.set("tod", $("tod").value);
   q.set("resolution", $("res").value);
   if (phase !== null) {
@@ -143,6 +155,9 @@ function params() {
 let pending = null;
 function refresh() {
   clearTimeout(pending);
+  $("retry").hidden = true;
+  previewReady = false;
+  updateExport();
   const my = ++seq;
   pending = setTimeout(() => doRefresh(my), 60);
 }
@@ -155,19 +170,40 @@ async function doRefresh(my) {
     if (my !== seq) return;
     const old = $("view").src;
     $("view").src = URL.createObjectURL(blob);
-    if (old.startsWith("blob:")) URL.revokeObjectURL(old);
+    if (old?.startsWith("blob:")) URL.revokeObjectURL(old);
+    await $("view").decode();
+    if (my !== seq) return;
     $("chip_light").textContent = r.headers.get("X-Light");
+    previewReady = true;
+    if ($("status").dataset.previewError) {
+      $("status").textContent = "";
+      delete $("status").dataset.previewError;
+    }
     if (playing && phase < 1) {
-      $("time").value = Math.min(1, phase + 0.02);
-      pending = setTimeout(step, 100);
+      // Leave the slider on the displayed frame until the next step starts.
+      pending = setTimeout(() => {
+        if (!playing || my !== seq) return;
+        $("time").value = Math.min(1, phase + 0.02);
+        step();
+      }, 100);
     } else stop();
   } catch (err) {
-    if (my === seq) { stop(); $("status").textContent = "Preview failed " + err.message; }
+    if (my === seq) {
+      stop();
+      const old = $("view").src;
+      $("view").removeAttribute("src");
+      if (old?.startsWith("blob:")) URL.revokeObjectURL(old);
+      $("chip_light").textContent = "Unavailable";
+      $("status").dataset.previewError = "1";
+      $("status").textContent = "Preview failed. " + err.message;
+      $("retry").hidden = false;
+    }
   } finally {
-    if (my === seq) $("busy").classList.remove("on");
+    if (my === seq) { $("busy").classList.remove("on"); updateExport(); }
   }
 }
 function stop() {
+  clearTimeout(pending);
   playing = false;
   $("play").textContent = "▶ Build & light";
 }
@@ -178,15 +214,19 @@ function still() {
   $("tlabel").textContent = "still";
   refresh();
 }
+function heroLight() {
+  const info = meta.presets.find(x => x.name === preset);
+  heroMode = true; $("v_tod").textContent = "hero"; $("tod").value = info.hero_tod.toFixed(2);
+  still();
+}
 function setPreset(p) {
   preset = p;
   document.querySelectorAll(".pbtn").forEach(b => b.classList.toggle("active", b.dataset.p === p));
   $("chip_preset").textContent = p;
   const info = meta.presets.find(x => x.name === p);
   $("desc").textContent = info.title + " — " + info.subtitle;
-  heroMode = true; $("v_tod").textContent = "hero"; $("tod").value = info.hero_tod.toFixed(2);
   $("build").value = 1; $("v_build").textContent = "100%";
-  still();
+  heroLight();
 }
 fetch("/api/meta").then(r => r.json()).then(m => {
   meta = m;
@@ -198,15 +238,24 @@ fetch("/api/meta").then(r => r.json()).then(m => {
     $("presets").appendChild(b);
   });
   setPreset(preset);
+  $("reset").disabled = false;
+}).catch(err => {
+  $("status").textContent = "Could not load presets. Reload Studio to try again. " + err.message;
 });
 $("tod").oninput = () => { heroMode = false; $("v_tod").textContent = todLabel(+$("tod").value); still(); };
 $("build").oninput = () => { $("v_build").textContent = Math.round($("build").value * 100) + "%"; still(); };
-for (const key of ["seed", "res", "anim_loop", "anim_build", "anim_sweep"]) $(key).onchange = refresh;
-$("reset").onclick = () => setPreset(preset);
-function todLabel(t) { const h = t * 24; return String(Math.floor(h)).padStart(2, "0") + ":" + String(Math.floor((h % 1) * 60)).padStart(2, "0"); }
+$("seed").oninput = refresh;
+for (const key of ["res", "anim_loop", "anim_build", "anim_sweep"]) $(key).onchange = refresh;
+$("reset").onclick = heroLight;
+$("retry").onclick = refresh;
+function todLabel(t) {
+  // Slider ticks are whole seconds. Avoid losing a minute to fractional-hour roundoff.
+  const minutes = Math.floor(Math.round(t * 86400) / 60);
+  return String(Math.floor(minutes / 60)).padStart(2, "0") + ":" + String(minutes % 60).padStart(2, "0");
+}
 function step() {
   phase = +$("time").value;
-  $("tlabel").textContent = "loop " + Math.round(phase * 100) + "%";
+  $("tlabel").textContent = "loop " + Math.round(phase * 1000) / 10 + "%";
   refresh();
 }
 $("time").oninput = () => { stop(); step(); };
@@ -218,9 +267,13 @@ $("play").onclick = () => {
   step();
 };
 $("export").onclick = async () => {
-  $("export").disabled = true; $("status").textContent = "Rendering export… this can take a minute for animations.";
+  if (!previewReady || exporting) return;
+  if ($("fmt").value !== "png" && (!$("dur").reportValidity() || !$("fps").reportValidity())) return;
+  stop();
+  exporting = true; updateExport();
+  $("status").textContent = "Rendering export… this can take a minute for animations.";
   try {
-    const body = {preset, seed: +($("seed").value || 1), format: $("fmt").value, resolution: $("res").value,
+    const body = {preset, seed: seedValue(), format: $("fmt").value, resolution: $("res").value,
       duration: +$("dur").value, fps: +$("fps").value, progress: +$("build").value,
       build: $("anim_build").checked, sweep: $("anim_sweep").checked, loop: $("anim_loop").checked};
     if (phase !== null && body.format === "png") body.u = phase;
@@ -233,7 +286,7 @@ $("export").onclick = async () => {
     setTimeout(() => URL.revokeObjectURL(a.href), 30000);
     $("status").textContent = "Exported " + a.download;
   } catch (e) { $("status").textContent = "Export failed: " + e.message; }
-  $("export").disabled = false;
+  exporting = false; updateExport();
 };
 </script>
 </body>
@@ -255,6 +308,36 @@ def _q(query: dict, key: str, default=None):
     return vals[0] if vals else default
 
 
+def _seed(value: object) -> int:
+    """The query and JSON paths must never select different scenes by rounding."""
+    message = "seed must be a nonnegative integer"
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise ValueError(message)
+    try:
+        seed = int(value)
+    except (ValueError, OverflowError) as exc:
+        raise ValueError(message) from exc
+    if seed < 0 or (isinstance(value, float) and value != seed):
+        raise ValueError(message)
+    return seed
+
+
+def _animation_options(settings: dict) -> dict[str, bool]:
+    """Accept the same switches in query strings and JSON, including explicit zeros."""
+    options = {}
+    for key, default in (("build", True), ("sweep", True), ("loop", False)):
+        value = settings.get(key, default)
+        if isinstance(value, str):
+            value = value.strip().lower()
+        if value in (True, "true", "1"):
+            options[key] = True
+        elif value in (False, "false", "0"):
+            options[key] = False
+        else:
+            raise ValueError(f"{key} must be true, false, 1 or 0")
+    return options
+
+
 def _sample(scene, settings: dict) -> tuple[float, float]:
     tod = settings.get("tod")
     tod = scene.hero_tod if tod in (None, "") else float(tod)
@@ -266,13 +349,11 @@ def _sample(scene, settings: dict) -> tuple[float, float]:
         raise ValueError("timeline position must be in [0, 1]")
     # The scrubber includes the endpoint while animation_state wraps at 1.
     return animation_state(min(u, math.nextafter(1.0, 0.0)), tod, build_progress=progress,
-                           build=bool(int(settings.get("build", 1))),
-                           sweep=bool(int(settings.get("sweep", 1))),
-                           loop=bool(int(settings.get("loop", 0))))
+                           **_animation_options(settings))
 
 
 def render_preview(query: dict) -> tuple[bytes, str]:
-    scene = build_scene(_q(query, "preset", "roman-basilica"), int(_q(query, "seed", 1)))
+    scene = build_scene(_q(query, "preset", "roman-basilica"), _seed(_q(query, "seed", 1)))
     progress, tod = _sample(scene, {key: _q(query, key) for key in query})
     w, h = map(int, _q(query, "resolution", "1280x720").lower().split("x"))
     if not (16 <= w <= 7680 and 16 <= h <= 4320):
@@ -292,7 +373,7 @@ def export_bytes(body: dict) -> tuple[bytes, str, str]:
     if fmt not in ("png", "gif", "mp4"):
         raise ValueError("format must be png, gif or mp4")
     w, h = (int(v) for v in str(body.get("resolution", "1280x720")).lower().split("x"))
-    seed = int(body.get("seed", 1))
+    seed = _seed(body.get("seed", 1))
     tod = body.get("tod")
     progress = float(body.get("progress", 1.0))
     if fmt == "png" and "u" in body:
@@ -301,8 +382,8 @@ def export_bytes(body: dict) -> tuple[bytes, str, str]:
         out = Path(tmp) / f"export.{fmt}"
         render_to_file(out, preset, fmt=fmt, width=w, height=h, duration=float(body.get("duration", 8)),
                        fps=float(body.get("fps", 24)), seed=seed,
-                       tod=None if tod is None else float(tod), progress=progress, loop=bool(body.get("loop", False)),
-                       build=bool(body.get("build", True)), sweep=bool(body.get("sweep", True)))
+                       tod=None if tod in (None, "") else float(tod), progress=progress,
+                       **_animation_options(body))
         data = out.read_bytes()
     ctype = {"png": "image/png", "gif": "image/gif", "mp4": "video/mp4"}[fmt]
     return data, f"{preset}.{fmt}", ctype
