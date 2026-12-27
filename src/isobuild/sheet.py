@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from isobuild.export import animation_state, encode_frames
-from isobuild.presets import PRESET_INFO, PRESET_NAMES, build_scene
+from isobuild.export import _check_output, _save_image, animation_state, encode_frames, frame_count
+from isobuild.presets import PRESET_INFO, PRESET_NAMES, build_scene, get_preset
 from isobuild.render import render
 
 BG = (14, 15, 20)
@@ -52,11 +53,18 @@ def tracked(draw: ImageDraw.ImageDraw, xy, text: str, fnt, fill, spacing: float 
 def build_proof_sheet(output: str | Path, *, cell_width: int = 800, seed: int | None = None,
                       tod: float | None = None, columns: int = 3) -> Path:
     """Render every preset and lay them out as a labelled 3x2 grid."""
-    if cell_width < 160:
-        raise ValueError("cell_width must be at least 160")
+    out = Path(output)
+    fmt = Image.registered_extensions().get(out.suffix.lower())
+    if fmt not in Image.SAVE:
+        raise ValueError("expected a writable image extension")
+    if type(cell_width) is not int or not 160 <= cell_width <= 7680:
+        raise ValueError("cell_width must be an integer between 160 and 7680")
+    if type(columns) is not int or not 1 <= columns <= len(PRESET_NAMES):
+        raise ValueError("columns must be between 1 and the number of presets")
+    _check_output(out)
     cw = cell_width
     ch = round(cw * 9 / 16)
-    cols = max(1, columns)
+    cols = columns
     names = list(PRESET_NAMES)
     rows = (len(names) + cols - 1) // cols
     pad = round(cw * 0.045)
@@ -97,9 +105,7 @@ def build_proof_sheet(output: str | Path, *, cell_width: int = 800, seed: int | 
 
     foot = "proofgauge / isobuild   ·   CPU-only procedural renderer   ·   MIT"
     d.text((pad, height - footer_h + 4 * s), foot, font=font(round(14 * s)), fill=MUTED)
-    out = Path(output)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    canvas.save(out, optimize=True)
+    _save_image(canvas, out, fmt)
     return out
 
 
@@ -107,45 +113,58 @@ def build_demo_gif(output: str | Path, *, width: int = 480, fps: int = 12,
                    seconds_per_preset: float = 3.2, presets: tuple[str, ...] | None = None,
                    seed: int | None = None) -> Path:
     """Animated montage: each preset builds up layer by layer, sweeps to night, cross-fades on."""
-    names = list(presets or PRESET_NAMES)
+    names = [get_preset(name) for name in (PRESET_NAMES if presets is None else presets)]
+    if not names:
+        raise ValueError("demo requires at least one preset")
+    if type(width) is not int or not 32 <= width <= 7680:
+        raise ValueError("demo width must be between 32 and 7680")
+    if type(fps) is not int or not 1 <= fps <= 100:
+        raise ValueError("demo fps must be an integer between 1 and 100")
+    n = max(4, frame_count(seconds_per_preset, fps))
+    fade = min(n - 1, max(1, round(0.35 * fps)))
+    out = Path(output)
+    if out.suffix.lower() != ".gif":
+        raise ValueError("demo output must have a .gif extension")
+    encode_frames(_demo_frames(names, width, n, fade, seed), out, "gif", fps)
+    return out
+
+
+def _demo_frames(names: list[str], width: int, n: int, fade: int,
+                 seed: int | None) -> Iterator[Image.Image]:
+    """Hold the current scene and a single transition image for the next preset."""
     height = round(width * 9 / 16)
-    n = max(4, int(round(seconds_per_preset * fps)))
-    fade = max(1, int(round(0.35 * fps)))
-    clips: list[list[np.ndarray]] = []
-    labels: list[str] = []
-    for name in names:
-        scene = build_scene(name, seed)
-        clip = []
+    fnt = font(max(11, round(width * 0.03)), "bold")
+    scene = build_scene(names[0], seed)
+    head = None
+    for ci, name in enumerate(names):
+        next_name = names[(ci + 1) % len(names)]
         for i in range(n):
-            # Stop the timeline before the return-to-hero segment so each clip ends at night.
+            # End each scene at night and cross-fade into the next foundation.
             u = 0.86 * i / (n - 1)
             p, t = animation_state(u, scene.hero_tod)
-            clip.append(np.asarray(render(scene, width, height, tod=t, progress=p, supersample=2),
-                                  dtype=np.float32))
-        clips.append(clip)
-        labels.append(PRESET_INFO[name]["title"])
-    fnt = font(max(11, round(width * 0.03)), "bold")
-    frames: list[Image.Image] = []
-    k = len(clips)
-    for ci, clip in enumerate(clips):
-        nxt = clips[(ci + 1) % k]
-        for i in range(n):
-            f = clip[i]
-            label = labels[ci]
+            if i == 0 and head is not None:
+                img = head
+            else:
+                img = render(scene, width, height, tod=t, progress=p, supersample=2)
+            label = PRESET_INFO[name]["title"]
+            if i == n - fade:
+                following = build_scene(next_name, seed)
+                head = render(following, width, height, tod=following.hero_tod,
+                              progress=0, supersample=2)
+                target = np.asarray(head, dtype=np.float32)
             if i >= n - fade:
                 a = (i - (n - fade) + 1) / (fade + 1)
-                f = f * (1 - a) + nxt[0] * a
+                f = np.asarray(img, dtype=np.float32) * (1 - a) + target * a
+                img = Image.fromarray(np.clip(f + 0.5, 0, 255).astype(np.uint8))
+                del f
                 if a > 0.5:
-                    label = labels[(ci + 1) % k]
-            img = Image.fromarray(np.clip(f + 0.5, 0, 255).astype(np.uint8))
+                    label = PRESET_INFO[next_name]["title"]
             d = ImageDraw.Draw(img, "RGBA")
             tw = d.textlength(label, font=fnt)
             m = round(width * 0.025)
             d.rounded_rectangle([m, height - m - round(width * 0.055), m + tw + 2 * m,
                                  height - m], radius=6, fill=(10, 10, 14, 170))
             d.text((2 * m, height - m - round(width * 0.048)), label, font=fnt, fill=(240, 232, 216))
-            frames.append(img)
-    out = Path(output)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    encode_frames(frames, out, "gif", fps)
-    return out
+            yield img
+        del target
+        scene = following

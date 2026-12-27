@@ -134,7 +134,8 @@ def test_render_still_png(tmp_path):
     out = tmp_path / "s.png"
     rep = render_to_file(out, "ziggurat-temple", width=160, height=90, supersample=1)
     assert out.exists() and rep["frames"] == 1
-    assert Image.open(out).size == (160, 90)
+    with Image.open(out) as img:
+        assert img.size == (160, 90)
 
 
 def test_small_resolution_rejected():
@@ -165,7 +166,8 @@ def test_cli_render_png(tmp_path):
     out = tmp_path / "r.png"
     assert main(["render", "-p", "modern-skyline", "-o", str(out), "--resolution", "160x90",
                  "--supersample", "1", "--build-progress", "0.6", "--tod", "0.8", "--json"]) == 0
-    assert Image.open(out).size == (160, 90)
+    with Image.open(out) as img:
+        assert img.size == (160, 90)
 
 
 def test_cli_render_progress_out_of_range():
@@ -176,8 +178,8 @@ def test_cli_render_progress_out_of_range():
 def test_cli_sheet(tmp_path):
     out = tmp_path / "sheet.png"
     assert main(["sheet", "-o", str(out), "--cell-width", "200"]) == 0
-    img = Image.open(out)
-    assert img.width > 600 and img.height > 300
+    with Image.open(out) as img:
+        assert img.width > 600 and img.height > 300
 
 
 def test_proof_sheet_rejects_tiny(tmp_path):
@@ -225,14 +227,15 @@ def test_studio_http_index_and_meta(server):
 
 
 def test_studio_http_frame(server):
-    r = urllib.request.urlopen(server + "/api/frame?preset=ziggurat-temple&progress=0.7")
-    assert r.headers["Content-Type"] == "image/png"
-    assert r.headers["X-Light"]
+    with urllib.request.urlopen(server + "/api/frame?preset=ziggurat-temple&progress=0.7") as r:
+        assert r.headers["Content-Type"] == "image/png"
+        assert r.headers["X-Light"]
 
 
 def test_studio_http_bad_preset(server):
     with pytest.raises(urllib.error.HTTPError) as exc:
         urllib.request.urlopen(server + "/api/frame?preset=nope")
+    exc.value.close()
     assert exc.value.code == 400
 
 
@@ -248,4 +251,5 @@ def test_studio_http_export(server):
 def test_studio_http_404(server):
     with pytest.raises(urllib.error.HTTPError) as exc:
         urllib.request.urlopen(server + "/missing")
+    exc.value.close()
     assert exc.value.code == 404
